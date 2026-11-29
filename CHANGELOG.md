@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.6
+
+- Removing the last set-up and adding one again brings the card back without restarting Home Assistant.
+- Opening an app on a TV no longer reports success from an earlier reply when the command never ran.
+- "On TV today" loads the viewer's time zone without blocking Home Assistant, and falls back to the house's zone for a
+  name that is not a time zone.
+
 ## 0.8.5 (29 November 2026)
 
 A code review found these. Each fix has a test that fails without it.

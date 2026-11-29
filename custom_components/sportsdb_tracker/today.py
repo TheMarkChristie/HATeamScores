@@ -98,7 +98,11 @@ class TodayStore:
         return out, failed
 
     async def listing(self, day: date | None = None, tz_name: str | None = None) -> dict[str, Any]:
-        tz = (dt_util.get_time_zone(tz_name) if tz_name else None) or dt_util.get_default_time_zone()
+        try:                       # loaded off the event loop; a name that is no zone falls back to the house's own
+            asked = await dt_util.async_get_time_zone(tz_name) if tz_name else None
+        except ValueError:
+            asked = None
+        tz = asked or dt_util.get_default_time_zone()
         today = day or dt_util.now(tz).date()
         programmes = get_guide(self._hass).programmes()
         if not programmes:

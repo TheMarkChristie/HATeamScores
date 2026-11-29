@@ -25,6 +25,7 @@ from .today import async_register as async_register_today
 PLATFORMS = [Platform.SENSOR]
 _STATIC_REGISTERED = f"{DOMAIN}_static_registered"
 _CARD_URL = f"{DOMAIN}_card_url"
+_CARD_ON = f"{DOMAIN}_card_on"           # the card is in the frontend now: taken out with the last set-up, put back with the next
 
 type SportsDBConfigEntry = ConfigEntry[SportsDBCoordinator]
 
@@ -53,15 +54,25 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         await hass.http.async_register_static_paths(
             [StaticPathConfig(URL_BASE, str(Path(__file__).parent / "www"), cache_headers=False)])
         hass.data[_STATIC_REGISTERED] = True
-    url = await _card_url(hass)
-    frontend.add_extra_js_url(hass, url)
     async_register_today(hass)             # the card's On TV today button asks over the websocket
     async_register_launch(hass)            # a tapped channel opens its app on the TV chosen (open_app, devices)
-    async_schedule_card_resource(hass, url)
+    await _async_add_card(hass)
     return True
 
 
+async def _async_add_card(hass: HomeAssistant) -> None:
+    """The card in front of every dashboard and in the dashboard resources, once."""
+    if hass.data.get(_CARD_ON):
+        return
+    hass.data[_CARD_ON] = True
+    url = await _card_url(hass)
+    frontend.add_extra_js_url(hass, url)
+    async_schedule_card_resource(hass, url)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: SportsDBConfigEntry) -> bool:
+    if hass.data.get(_CARD_ON) is False:          # removing the last set-up had taken the card away until a restart
+        await _async_add_card(hass)
     coordinator = SportsDBCoordinator(hass, entry, get_client(hass))
     await coordinator.async_load()
     await coordinator.async_config_entry_first_refresh()
@@ -86,3 +97,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if not [e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != entry.entry_id]:
         frontend.remove_extra_js_url(hass, await _card_url(hass))
         await async_remove_card_resource(hass)
+        hass.data[_CARD_ON] = False

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from typing import Any
 
 import voluptuous as vol
@@ -88,9 +89,16 @@ def cast_devices(hass: HomeAssistant) -> list[dict[str, Any]]:
 
 
 async def _adb(hass: HomeAssistant, bridge: str, command: str) -> str:
-    await hass.services.async_call("androidtv", "adb_command", {"entity_id": bridge, "command": command}, blocking=True)
+    """The box's reply to this command, or nothing. The bridge keeps the last reply it got when a command never ran (a
+    busy or dropped connection returns without an error), so each command ends by echoing a mark of its own and only a
+    reply carrying that mark is this command's (28 Nov 2026 review, Q8-3: an app was said to be open from the reply
+    before)."""
+    mark = f"sdb-{secrets.token_hex(4)}"
+    await hass.services.async_call("androidtv", "adb_command", {"entity_id": bridge, "command": f"{command}; echo {mark}"},
+                                   blocking=True)
     state = hass.states.get(bridge)
-    return str((state.attributes.get("adb_response") if state else "") or "")
+    reply = str((state.attributes.get("adb_response") if state else "") or "")
+    return reply.replace(mark, "").strip() if mark in reply else ""
 
 
 async def _open_app(call: ServiceCall) -> None:
