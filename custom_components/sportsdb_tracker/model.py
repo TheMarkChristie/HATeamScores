@@ -3,7 +3,8 @@
 Nothing here imports Home Assistant, so tests/ runs it on plain Python. The coordinator only sequences the API calls
 around these functions:
 
-  needs_lookup / absorb_lookup   a fixture whose kick-off has passed is looked up by id until it is finished
+  needs_lookup / absorb_lookup   a fixture whose kick-off has passed is looked up by id until it is finished, or for
+                                 LOOKUP_GRACE_HOURS after its expected end when no result comes
   needs_next / absorb_next       the team's next fixture is read, and re-read now and then in case it moved
   absorb_last                    on first run, the latest result TheSportsDB lists (a home game on the free key)
   present                        the sensor's state (PRE, IN, POST, NOT_FOUND) and attributes: the game shown, both
@@ -24,6 +25,7 @@ from .const import (
     GAME_MINUTES,
     HIGHLIGHTS_DAYS,
     HIGHLIGHTS_RECHECK_HOURS,
+    LONGEST_GAME_DAYS,
     LOOKUP_GRACE_HOURS,
     NEXT_CHECK_MINUTES,
     RESULT_WAIT_MINUTES,
@@ -316,8 +318,32 @@ def _live(mem: Memory, now: datetime) -> bool:
     return mem.tracked is not None and mem.tracked.start is not None and now >= mem.tracked.start
 
 
+def _overdue(game: Event, now: datetime) -> bool:
+    """So long past its end that a result is no longer waited for. A sport whose games can run for days is waited for
+    as if its longest had been played."""
+    end = game.expected_end
+    if end is None:
+        return False
+    if days := LONGEST_GAME_DAYS.get(game.sport):
+        end = max(end, game.start + timedelta(days=days))
+    return now > end + timedelta(hours=LOOKUP_GRACE_HOURS)
+
+
+def _follow_under_way(mem: Memory, now: datetime) -> None:
+    """The tracked game is done with. One listed behind it that has kicked off meanwhile is followed next, as the API may
+    no longer list it as coming; with none, nothing is tracked until the next fixture is read."""
+    mem.tracked = next((e for e in mem.upcoming if e.start is not None and e.start <= now and not _overdue(e, now)), None)
+
+
+def _give_up(mem: Memory, now: datetime) -> None:
+    """The tracked game is let go with no result: out of the fixtures too, so nothing shows it as awaited."""
+    gone = mem.tracked.id
+    mem.upcoming = [e for e in mem.upcoming if e.id != gone and not _overdue(e, now)]
+    _follow_under_way(mem, now)
+
+
 def needs_lookup(mem: Memory, now: datetime) -> bool:
-    """The tracked fixture has kicked off: read it by id until it is finished."""
+    """The tracked fixture has kicked off: read it by id until it is finished (or given up on)."""
     return _live(mem, now)
 
 
@@ -326,20 +352,21 @@ def absorb_lookup(mem: Memory, event: Event | None, now: datetime) -> None:
     if tracked is None:
         return
     if event is None:
-        end = tracked.expected_end
-        if end is not None and now > end + timedelta(hours=LOOKUP_GRACE_HOURS):
-            mem.tracked = None               # the API lost it: stop asking
+        if _overdue(tracked, now):
+            _give_up(mem, now)               # the API lost it: stop asking
         return
     if event.cancelled:
-        mem.tracked = None
         mem.upcoming = [e for e in mem.upcoming if e.id != event.id]
+        _follow_under_way(mem, now)
         return
     if event.finished(now):
         end = event.expected_end
         event.finished_at = min(now, end) if end else now
         _remember_finished(mem, [event])
         mem.last = event
-        mem.tracked = None
+        _follow_under_way(mem, now)
+    elif _overdue(event, now):
+        _give_up(mem, now)                   # never marked finished: a result not entered, or a game not played
     else:
         event.finished_at = None
         mem.tracked = event                  # keeps a moved kick-off, a status, premium live scores
@@ -347,8 +374,9 @@ def absorb_lookup(mem: Memory, event: Event | None, now: datetime) -> None:
 
 
 def needs_next(mem: Memory, now: datetime) -> bool:
-    """No fixture is tracked, or the one tracked was read a while ago (it may have moved). Not during a game."""
-    if _live(mem, now):
+    """No fixture is tracked, or the list was read a while ago (a game may have moved). Not during a game; once it is
+    past its expected end the list is read again, so the next fixture shows while its result is awaited."""
+    if _live(mem, now) and now < mem.tracked.expected_end:
         return False
     if mem.tracked is None or mem.checked_next is None:
         return True
@@ -358,9 +386,15 @@ def needs_next(mem: Memory, now: datetime) -> bool:
 def absorb_next(mem: Memory, events: list[Event], now: datetime) -> None:
     mem.checked_next = now
     done = {e.id for e in mem.recent} | ({mem.last.id} if mem.last else set())
-    upcoming = sorted((e for e in events if e.start is not None and not e.cancelled and e.id not in done), key=lambda e: e.start)
+    upcoming = sorted((e for e in events if e.start is not None and not e.cancelled and e.id not in done
+                       and (e.finished(now) or not _overdue(e, now))),       # one given up on is not taken up again
+                      key=lambda e: e.start)
     if _live(mem, now):                      # the game in play stays first; the list behind it may still refresh
-        mem.upcoming = [mem.tracked] + [e for e in upcoming if e.id != mem.tracked.id]
+        listed = done | {e.id for e in events} | {mem.tracked.id}    # one the API names is as it says now (postponed too)
+        under_way = [e for e in mem.upcoming          # one under way stays, though the API may no longer give it as coming
+                     if e.id not in listed and e.start is not None and e.start <= now and not _overdue(e, now)]
+        behind = sorted(under_way + [e for e in upcoming if e.id != mem.tracked.id], key=lambda e: e.start)
+        mem.upcoming = [mem.tracked] + behind
         return
     mem.upcoming = upcoming
     mem.tracked = upcoming[0] if upcoming else None

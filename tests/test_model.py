@@ -252,3 +252,149 @@ class Trimmed(unittest.TestCase):
         self.assertEqual(old["results"][0]["goals"], [], "older than SCORERS_DAYS: the score stays, the scorers go")
         self.assertEqual(old["results"][0]["home_score"], 2)
 
+
+
+class NoResultTests(unittest.TestCase):
+    """A game TheSportsDB never posts a result for (not entered, or not played) must not hold the team for good."""
+
+    SUNDAY = dict(HOME_NS, idEvent="2537331", strEvent="Glasgow Clan vs Fife Flyers", strTimestamp="2026-10-12T16:00:00",
+                  dateEvent="2026-10-12", strTime="16:00:00")
+
+    def setUp(self):
+        self.team = model.Team.parse(CLAN)
+        self.mem = model.Memory(seeded=True)
+        self.asked: list[datetime] = []
+        model.absorb_next(self.mem, [model.Event.parse(HOME_NS)], T("2026-10-11T10:00:00"))
+
+    def poll(self, start, end, answer=lambda event_id, now: HOME_NS, coming=lambda now: [NEXT_AWAY]):
+        """The coordinator's updates every ten minutes from start to end, as it calls the model."""
+        now = T(start)
+        while now <= T(end):
+            if model.needs_lookup(self.mem, now) and self.mem.tracked is not None:
+                self.asked.append(now)
+                raw = answer(self.mem.tracked.id, now)
+                model.absorb_lookup(self.mem, model.Event.parse(raw) if raw else None, now)
+            if model.needs_next(self.mem, now):
+                model.absorb_next(self.mem, [model.Event.parse(r) for r in coming(now)], now)
+            now += timedelta(minutes=10)
+        return model.present(self.team, self.mem, T(end), 24, 6)
+
+    def assert_moved_on(self, state, attrs):
+        self.assertEqual(self.mem.tracked.id, NEXT_AWAY["idEvent"])
+        self.assertEqual(state, "PRE")
+        self.assertEqual([f["event_id"] for f in attrs["fixtures"]], [NEXT_AWAY["idEvent"]])
+        self.assertFalse(any(f["awaiting"] for f in attrs["fixtures"]), "the card would show an awaited game whatever its date")
+        self.assertLess(max(self.asked), T("2026-10-12T18:10:00"), "not asked for again a day after its expected end")
+
+    def test_two_days_of_not_started(self):
+        self.assert_moved_on(*self.poll("2026-10-11T15:00:00", "2026-10-13T15:00:00"))
+
+    def test_the_api_still_lists_it_as_coming(self):
+        self.assert_moved_on(*self.poll("2026-10-11T15:00:00", "2026-10-13T15:00:00", coming=lambda now: [HOME_NS, NEXT_AWAY]))
+
+    def test_a_game_the_api_lost_leaves_the_fixtures_too(self):
+        self.assert_moved_on(*self.poll("2026-10-11T15:00:00", "2026-10-13T15:00:00", answer=lambda i, now: None))
+
+    def test_stuck_in_storage_it_is_let_go_at_the_first_read(self):
+        self.mem = model.Memory.from_dict(self.mem.to_dict())
+        self.assert_moved_on(*self.poll("2026-10-12T18:00:00", "2026-10-12T18:00:00"))
+        self.assertEqual(len(self.asked), 1)
+
+    def test_the_next_fixture_is_listed_while_the_result_is_awaited(self):
+        state, attrs = self.poll("2026-10-11T15:00:00", "2026-10-11T19:00:00")
+        self.assertEqual((state, attrs["clock"]), ("POST", "Awaiting result"))
+        self.assertEqual([f["event_id"] for f in attrs["fixtures"]], [HOME_NS["idEvent"], NEXT_AWAY["idEvent"]])
+
+    def test_a_result_within_the_day_still_arrives(self):
+        final = dict(HOME_NS, strStatus="FT", intHomeScore="4", intAwayScore="2")
+        answer = lambda i, now: final if now >= T("2026-10-12T12:00:00") else HOME_NS  # noqa: E731
+        _, attrs = self.poll("2026-10-11T15:00:00", "2026-10-12T13:00:00", answer=answer)
+        self.assertEqual((attrs["results"][0]["event_id"], attrs["results"][0]["home_score"]), (HOME_NS["idEvent"], 4))
+
+    def test_a_game_moved_to_a_later_date_is_kept(self):
+        moved = dict(HOME_NS, strTimestamp="2026-11-01T15:00:00", dateEvent="2026-11-01")
+        self.poll("2026-10-11T15:00:00", "2026-10-13T15:00:00", answer=lambda i, now: moved, coming=lambda now: [moved])
+        self.assertEqual((self.mem.tracked.id, self.mem.tracked.start), (HOME_NS["idEvent"], T("2026-11-01T15:00:00")))
+
+    def test_the_next_days_game_is_not_lost_behind_it(self):
+        """Saturday and Sunday games: the second is under way when the first is let go, and the API, giving only what is
+        still to come, no longer lists it."""
+        def coming(now):
+            return [self.SUNDAY] if now < T("2026-10-12T16:00:00") else [NEXT_AWAY]
+
+        final = dict(self.SUNDAY, strStatus="FT", intHomeScore="3", intAwayScore="1")
+
+        def answer(event_id, now):
+            if event_id == HOME_NS["idEvent"]:
+                return HOME_NS
+            return final if now >= T("2026-10-12T19:00:00") else self.SUNDAY
+
+        _, attrs = self.poll("2026-10-11T15:00:00", "2026-10-12T17:30:00", answer=answer, coming=coming)
+        self.assertIn(self.SUNDAY["idEvent"], [f["event_id"] for f in attrs["fixtures"]])
+        _, attrs = self.poll("2026-10-12T17:40:00", "2026-10-12T20:00:00", answer=answer, coming=coming)
+        self.assertEqual([(r["event_id"], r["home_score"]) for r in attrs["results"]], [(self.SUNDAY["idEvent"], 3)])
+        self.assertEqual(self.mem.tracked.id, NEXT_AWAY["idEvent"])
+
+    def _saturday_settled_with_sunday_under_way(self, saturday_then):
+        """Sunday's game is under way, listed behind Saturday's, when Saturday's is settled (at 16:30) as given."""
+        def coming(now):
+            return [self.SUNDAY] if now < T("2026-10-12T16:00:00") else [NEXT_AWAY]
+
+        final = dict(self.SUNDAY, strStatus="FT", intHomeScore="3", intAwayScore="1")
+
+        def answer(event_id, now):
+            if event_id == HOME_NS["idEvent"]:
+                return saturday_then if now >= T("2026-10-12T16:30:00") else HOME_NS
+            return final if now >= T("2026-10-12T19:00:00") else self.SUNDAY
+
+        return self.poll("2026-10-11T15:00:00", "2026-10-12T20:00:00", answer=answer, coming=coming)[1]
+
+    def test_a_late_result_does_not_lose_the_game_listed_behind_it(self):
+        final = dict(HOME_NS, strStatus="FT", intHomeScore="4", intAwayScore="2")
+        attrs = self._saturday_settled_with_sunday_under_way(final)
+        self.assertEqual([(r["event_id"], r["home_score"]) for r in attrs["results"]],
+                         [(self.SUNDAY["idEvent"], 3), (HOME_NS["idEvent"], 4)])
+        self.assertEqual(self.mem.tracked.id, NEXT_AWAY["idEvent"])
+
+    def test_nor_does_hearing_late_that_the_first_was_off(self):
+        attrs = self._saturday_settled_with_sunday_under_way(dict(HOME_NS, strPostponed="yes"))
+        self.assertEqual([(r["event_id"], r["home_score"]) for r in attrs["results"]], [(self.SUNDAY["idEvent"], 3)])
+        self.assertEqual(self.mem.tracked.id, NEXT_AWAY["idEvent"])
+
+    def test_one_listed_behind_and_then_called_off_goes_from_the_list(self):
+        def coming(now):
+            return [self.SUNDAY] if now < T("2026-10-12T16:00:00") else [dict(self.SUNDAY, strPostponed="yes"), NEXT_AWAY]
+
+        _, attrs = self.poll("2026-10-11T15:00:00", "2026-10-12T17:30:00", coming=coming)
+        self.assertEqual([f["event_id"] for f in attrs["fixtures"]], [HOME_NS["idEvent"], NEXT_AWAY["idEvent"]])
+
+
+class LongGameTests(unittest.TestCase):
+    """A cricket match can run for days, and stays unfinished at TheSportsDB until it is over."""
+
+    MATCH = dict(HOME_NS, idEvent="900", strSport="Cricket", strTimestamp="2026-10-01T10:00:00", dateEvent="2026-10-01",
+                 strTime="10:00:00", strStatus="Day 1")
+    FINAL = dict(MATCH, strStatus="FT", intHomeScore="300", intAwayScore="250")
+    setUp = NoResultTests.setUp
+    poll = NoResultTests.poll
+
+    def play(self, posted, until):
+        self.mem = model.Memory(seeded=True)
+        model.absorb_next(self.mem, [model.Event.parse(self.MATCH)], T("2026-09-30T10:00:00"))
+        answer = lambda i, now: self.FINAL if posted and now >= T(posted) else self.MATCH  # noqa: E731
+        coming = lambda now: [self.MATCH] if now < T("2026-10-01T10:00:00") else []  # noqa: E731
+        return self.poll("2026-10-01T09:00:00", until, answer=answer, coming=coming)[1]
+
+    def test_the_result_arrives_however_long_the_format(self):
+        for what, posted in (("four days", "2026-10-04T17:00:00"), ("five days, posted the next day", "2026-10-06T12:00:00"),
+                             ("six with a reserve day, posted the next day", "2026-10-07T17:00:00")):
+            with self.subTest(what):
+                attrs = self.play(posted, "2026-10-08T08:00:00")
+                self.assertEqual([(r["event_id"], r["home_score"]) for r in attrs["results"]], [("900", 300)])
+
+    def test_one_never_posted_is_still_let_go(self):
+        attrs = self.play(None, "2026-10-09T10:00:00")
+        self.assertIsNone(self.mem.tracked)
+        self.assertEqual((attrs["fixtures"], attrs["results"]), ([], []))
+        self.assertLess(max(self.asked), T("2026-10-08T10:20:00"), "a day after the sixth day")
+        self.assertGreater(max(self.asked), T("2026-10-08T09:40:00"))

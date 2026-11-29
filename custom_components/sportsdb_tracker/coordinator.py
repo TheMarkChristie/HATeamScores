@@ -73,6 +73,7 @@ class SportsDBCoordinator(DataUpdateCoordinator[Memory]):
         self._team_checked: datetime | None = None
         self._failing = False
         self._saved: dict[str, Any] | None = None
+        self._restored = False                     # the fixtures were read back from storage
 
     def _setting(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -103,6 +104,7 @@ class SportsDBCoordinator(DataUpdateCoordinator[Memory]):
                 self._team_fresh = True               # no lookup at start-up; the follow-up refresh checks it
                 checked = data.get("team_checked")
                 self._team_checked = datetime.fromisoformat(checked) if checked else None
+            self._restored = bool(data.get("memory"))
         except (KeyError, TypeError, ValueError) as err:
             _LOGGER.warning("%s: stored fixtures could not be read (%s); starting afresh", self.name, err)
             self.memory = Memory()
@@ -114,23 +116,11 @@ class SportsDBCoordinator(DataUpdateCoordinator[Memory]):
         failed = False
         startup = self.data is None
         try:
-            team_due = not self._team_fresh or (not startup and (
-                self._team_checked is None or now - self._team_checked >= timedelta(hours=TEAM_CHECK_HOURS)))
-            if team_due:
-                raw = await self.client.lookup_team(key, self.team.id)
-                if raw:
-                    self.team = Team.parse(raw)
-                self._team_fresh = True
-                self._team_checked = now
-            if needs_lookup(mem, now) and mem.tracked is not None:
-                raw = await self.client.lookup_event(key, mem.tracked.id)
-                absorb_lookup(mem, Event.parse(raw) if raw else None, now)
-            if needs_next(mem, now):
-                raws = await self.client.next_events(key, self.team.id)
-                absorb_next(mem, [Event.parse(r) for r in raws], now)
-                if not mem.seeded:
-                    raws = await self.client.last_events(key, self.team.id)
-                    absorb_last(mem, [Event.parse(r) for r in raws], now)
+            # at start-up, saved fixtures are shown as they are and TheSportsDB is asked nothing: Home Assistant waits
+            # for every team's first refresh, and the teams' reads queue one behind another (minutes while it is
+            # failing). The follow-up refresh makes them.
+            if not (startup and self._restored):
+                await self._read_fixtures(mem, now, key, startup)
         except SportsDBError as err:
             if mem.tracked is None and mem.last is None and not self._team_fresh:
                 raise UpdateFailed(f"TheSportsDB: {err}") from err
@@ -161,6 +151,48 @@ class SportsDBCoordinator(DataUpdateCoordinator[Memory]):
             spread = timedelta(seconds=sum(map(ord, self.entry.entry_id)) % 120)
             self.update_interval = min(self.update_interval, timedelta(minutes=STARTUP_FOLLOW_UP_MINUTES) + spread)
         return mem
+
+    async def _read_fixtures(self, mem: Memory, now: datetime, key: str, startup: bool) -> None:
+        """The team's details, the game that has kicked off and the next fixture, each when it is due. A refused read of
+        that game does not hold up the next fixture; its error is raised after it."""
+        answered = False                                     # TheSportsDB has answered another read this time
+        team_due = not self._team_fresh or (not startup and (
+            self._team_checked is None or now - self._team_checked >= timedelta(hours=TEAM_CHECK_HOURS)))
+        if team_due:
+            raw = await self.client.lookup_team(key, self.team.id)
+            if raw:
+                self.team = Team.parse(raw)
+            self._team_fresh = True
+            self._team_checked = now
+            answered = True
+        refused: SportsDBError | None = None
+        if needs_lookup(mem, now) and mem.tracked is not None:
+            try:
+                raw = await self.client.lookup_event(key, mem.tracked.id)
+            except SportsDBError as err:
+                refused = err
+            else:
+                absorb_lookup(mem, Event.parse(raw) if raw else None, now)
+        answered = await self._read_next(mem, now, key) or answered
+        if refused is None:
+            return
+        if answered:
+            # TheSportsDB is there, only not for this game: taken as lost, which lets it go only once it is overdue (in an
+            # outage nothing else answers, and the game is kept). With nothing then followed, the next fixture is due.
+            absorb_lookup(mem, None, now)
+            await self._read_next(mem, now, key)
+        raise refused
+
+    async def _read_next(self, mem: Memory, now: datetime, key: str) -> bool:
+        """The next fixture, when it is due (and on the first run the latest results). True: it was read."""
+        if not needs_next(mem, now):
+            return False
+        raws = await self.client.next_events(key, self.team.id)
+        absorb_next(mem, [Event.parse(r) for r in raws], now)
+        if not mem.seeded:
+            raws = await self.client.last_events(key, self.team.id)
+            absorb_last(mem, [Event.parse(r) for r in raws], now)
+        return True
 
     def _extra_names(self, team_id: str | None) -> list[str]:
         """Other names for this team (TheSportsDB's short name and alternates) to find it in the TV guides."""

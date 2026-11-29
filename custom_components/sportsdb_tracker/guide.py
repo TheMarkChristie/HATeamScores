@@ -142,5 +142,8 @@ class GuideStore:
             wait = GUIDE_RETRY_MINUTES * 60 if failed else GUIDE_REFRESH_HOURS * 3600
             self._next_at = monotonic() + wait
             self._running = False
+        # in the background, so Home Assistant's start-up does not wait for the reads: async_refresh, as the coordinator's
+        # async_request_refresh runs the refresh in a task of its own that start-up does wait for
         for coordinator in list(self._listeners):
-            self._hass.async_create_task(coordinator.async_request_refresh())
+            self._hass.async_create_background_task(coordinator.async_refresh(),
+                                                    name="sportsdb_tracker refresh after the TV guides")

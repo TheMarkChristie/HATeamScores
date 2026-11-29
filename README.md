@@ -64,7 +64,7 @@ It lists every tracked team's games by day: yesterday's results, today, then the
 Each row has the time, the two teams with their badges (your teams in bold), the score once it is in, and the venue
 and competition underneath. It is laid out for a phone first, each day its own panel. Times are shown in the viewer's
 time zone and 12/24-hour setting (the profile's), and the card's words are in English or Norwegian, from the user's
-language. A game past its end with no result yet shows "Awaiting result" until the score arrives.
+language. A game past its end with no result yet shows "Awaiting result" until the score arrives, for up to a day.
 
 Add it to a dashboard: **Edit dashboard > Add card**, search for **Team Scores**, or use **Manual** and paste:
 
@@ -158,8 +158,9 @@ round, the day and time, the venue, every channel showing it (the line under the
 country). Ice hockey shows the period and clock (`P2 13:13`); the NFL shows
 its scoring plays. A game in play lists the goals so far. The marker reads **Goals** when there are goals to list.
 
-After a restart the first update leaves out the channels, scorers and highlights so Home Assistant starts quickly; the
-next, three to five minutes later, fills them in.
+After a restart the first update shows the fixtures and results as they were saved and asks TheSportsDB nothing, so
+Home Assistant starts quickly; the next, three to five minutes later (sooner once the TV guides have downloaded), reads
+TheSportsDB again and fills in the channels, scorers and highlights.
 
 Scorers come from ESPN's public scores service for the competitions it covers (Premier League, EFL Cup, FA Cup,
 Scottish Premiership and cups, Champions League, Europa and Conference League, Nations League, Eliteserien, MLS, NFL,
@@ -245,8 +246,9 @@ The entity's picture is the team's badge, so the sensor also looks right in an e
 
 The free key lists a team's next fixture, home or away, but its results list only has home games. So the
 integration remembers each fixture as it appears, and once the kick-off has passed it looks that game up by its id
-every ten minutes until TheSportsDB marks it full time. That is how away results come through. What it remembers is
-saved in Home Assistant's storage, so a restart during a game loses nothing.
+every ten minutes until TheSportsDB marks it full time, or until a day after the game should have ended. That is how
+away results come through. What it remembers is saved in Home Assistant's storage, so a restart during a game loses
+nothing.
 
 Three things follow from this:
 
@@ -270,7 +272,11 @@ the fixtures exist.
 - **The sensor is `NOT_FOUND`.** TheSportsDB has no coming fixture and no past result for the team. Off-season
   teams sit here until their new schedule is published.
 - **A game is over but the sensor says `Awaiting result`.** TheSportsDB has not posted the score yet. The integration
-  keeps checking every ten minutes for a day.
+  keeps checking every ten minutes for a day. With no result by then (never entered, or a game that was not played) it
+  drops the game and moves on to the next fixture; a score posted later than that does not appear. A cricket match can
+  run for days and TheSportsDB does not say which format it is, so every cricket match is waited for until seven days
+  after its start. If TheSportsDB refuses to answer for that one game while it answers other requests, the same limit
+  applies; while it answers nothing, the game is kept.
 - **Logs.** Warnings from the integration appear under **Settings > System > Logs**, filtered for
   `sportsdb_tracker`.
 

@@ -77,10 +77,10 @@ CARD_FILE = "team-scores-card.js"
 UPDATE_MINUTES_IDLE = 30                 # between checks of the next fixture
 UPDATE_MINUTES_LIVE = 10                 # while a game is on, or its result is awaited
 TEAM_CHECK_HOURS = 24                    # the team's details (name, badge, league) are read again after this long
-STARTUP_FOLLOW_UP_MINUTES = 3            # the refresh at start-up skips channels, scorers and highlights; the next comes
-                                         # this soon (plus up to two minutes, spread over the teams) to fill them in
+STARTUP_FOLLOW_UP_MINUTES = 3            # the refresh at start-up skips channels, scorers, highlights and, with saved fixtures,
+                                         # every TheSportsDB read; the next comes this soon (plus up to two minutes, spread out)
 NEXT_CHECK_MINUTES = 30                  # re-read the next fixture this often (moved games, postponements)
-LOOKUP_GRACE_HOURS = 24                  # give up on a fixture this long after its expected end if the API loses it
+LOOKUP_GRACE_HOURS = 24                  # give up on a fixture this long after its expected end with no result (or lost by the API)
 
 # Mark's names for the sports, and the entity id prefixes the scoreboard card groups by
 SPORT_LABEL = {"Soccer": "Football"}
@@ -128,6 +128,9 @@ GAME_MINUTES = {
     "Volleyball": 130,
 }
 DEFAULT_GAME_MINUTES = 180
+# Sports whose games can run for days: a result is given up on only LOOKUP_GRACE_HOURS after the longest format would have
+# ended. TheSportsDB does not say a game's format; a Test match is five days of play, six with a reserve or rest day.
+LONGEST_GAME_DAYS = {"Cricket": 6}
 RESULT_WAIT_MINUTES = 30                 # after the expected end, "In play" becomes "Awaiting result"
 
 # TheSportsDB status values of a finished game (seen: FT in every sport checked on 11 Oct 2026)
